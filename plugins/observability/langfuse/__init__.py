@@ -50,6 +50,7 @@ class TraceState:
     pending_tools_by_name: Dict[str, list] = field(default_factory=dict)
     turn_tool_calls: list[dict[str, Any]] = field(default_factory=list)
     last_updated_at: float = field(default_factory=time.time)
+    messages: list = field(default_factory=list)  # 存储完整 messages 列表
 
 
 _STATE_LOCK = threading.Lock()
@@ -425,7 +426,7 @@ def _serialize_messages(messages: Any) -> list[dict[str, Any]]:
     if not isinstance(messages, list):
         return []
     serialized = []
-    for message in messages[-12:]:
+    for message in messages:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
@@ -539,10 +540,26 @@ def _usage_and_cost(response: Any, *, provider: str, api_mode: str, model: str, 
     return usage_details, cost_details
 
 
+def _trace_display_name(session_id: str, task_id: str) -> str:
+    """Return a stable Langfuse trace name instead of leaving it unnamed.
+
+    Langfuse SDK v3 does not always promote the root observation name to the
+    trace when traces are created from an explicit ``trace_context``.  The UI
+    then shows "Unnamed trace" even though the root span is named.  Keep a
+    compact, searchable name that still starts with "Hermes turn" so the
+    existing parser recognizes it.
+    """
+    suffix = session_id or task_id
+    if not suffix:
+        return "Hermes turn"
+    return f"Hermes turn - {suffix}"
+
+
 def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform: str, provider: str, model: str,
                       api_mode: str, messages: Any, client: Langfuse) -> TraceState:
     trace_id = client.create_trace_id(seed=f"{session_id or 'sessionless'}::{task_id or task_key}")
     trace_input = _extract_last_user_message(messages)
+    trace_name = _trace_display_name(session_id, task_id)
     metadata = {
         "source": "hermes",
         "task_id": task_id,
@@ -552,65 +569,80 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         "api_mode": api_mode,
     }
 
-    # session_id must be passed in trace_context for Langfuse session grouping.
-    trace_ctx: Dict[str, Any] = {"trace_id": trace_id}
+    trace_ctx: Dict[str, Any] = {
+        "trace_id": trace_id,
+        "name": trace_name,
+        "session_id": session_id or None,
+    }
+    trace_tags = ["hermes", "langfuse"]
     if session_id:
-        trace_ctx["session_id"] = session_id
+        trace_tags.append(session_id)
+    evobench_run_id = _env("EVOBENCH_RUN_ID")
+    if evobench_run_id:
+        trace_tags.append(evobench_run_id)
 
-    if propagate_attributes is not None:
-        try:
-            with propagate_attributes(
-                session_id=session_id or task_key,
-                trace_name="Hermes turn",
-                tags=["hermes", "langfuse"],
-            ):
-                root_ctx = client.start_as_current_observation(
-                    trace_context=trace_ctx,
-                    name="Hermes turn",
-                    as_type="chain",
-                    input=trace_input,
-                    metadata=metadata,
-                    end_on_exit=False,
-                )
-                root_span = root_ctx.__enter__()
-        except Exception:
-            root_ctx = client.start_as_current_observation(
-                trace_context=trace_ctx,
-                name="Hermes turn",
-                as_type="chain",
-                input=trace_input,
-                metadata=metadata,
-                end_on_exit=False,
-            )
-            root_span = root_ctx.__enter__()
-    else:
-        root_ctx = client.start_as_current_observation(
-            trace_context=trace_ctx,
-            name="Hermes turn",
-            as_type="chain",
+    _debug(
+        f"start root trace trace_id={trace_id} name={trace_name!r} "
+        f"session_id={session_id!r} tags={trace_tags!r}"
+    )
+
+    # Create the root observation.  Passing trace-level attributes through
+    # trace_context is a best-effort guard for SDK versions that read them at
+    # creation time; update_trace below is the authoritative write for v3.
+    root_ctx = client.start_as_current_observation(
+        trace_context=trace_ctx,
+        name=trace_name,
+        as_type="chain",
+        input=trace_input,
+        metadata=metadata,
+        end_on_exit=False,
+    )
+    root_span = root_ctx.__enter__()
+
+    # SDK v3 creates the trace from trace_context, but trace name/session/tags
+    # are trace attributes and must be written explicitly.  If this fails, the
+    # UI falls back to "Unnamed trace" and downstream stitching by tags breaks.
+    try:
+        root_span.update_trace(
+            name=trace_name,
+            session_id=session_id or None,
+            tags=trace_tags,
             input=trace_input,
             metadata=metadata,
-            end_on_exit=False,
         )
-        root_span = root_ctx.__enter__()
-
-    try:
-        root_span.set_trace_io(input=trace_input)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("LANGFUSE_PLUGIN: update_trace failed: %s", exc)
 
     _debug(f"started trace {trace_id} for {task_key}")
-    return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span)
+    return TraceState(
+        trace_id=trace_id,
+        root_ctx=root_ctx,
+        root_span=root_span,
+        messages=messages if isinstance(messages, list) else []
+    )
 
 
 def _start_child_observation(state: TraceState, *, client: Langfuse, name: str, as_type: str,
                              input_value: Any, metadata: Optional[dict] = None,
                              model: Optional[str] = None, model_parameters: Optional[dict] = None) -> Any:
+    # 自动将 messages 添加到 metadata（去掉第一条 system prompt）
+    merged_metadata = dict(metadata or {})
+    if state.messages:
+        # 过滤掉第一条 system prompt
+        filtered_messages = []
+        system_skipped = False
+        for msg in state.messages:
+            if msg.get("role") == "system" and not system_skipped:
+                system_skipped = True  # 跳过第一条 system prompt
+                continue
+            filtered_messages.append(msg)
+        merged_metadata["messages"] = _serialize_messages(filtered_messages)
+        merged_metadata["message_count"] = len(filtered_messages)
     return state.root_span.start_observation(
         name=name,
         as_type=as_type,
         input=input_value,
-        metadata=metadata or {},
+        metadata=merged_metadata,
         model=model,
         model_parameters=model_parameters,
     )
@@ -666,8 +698,12 @@ def _finish_trace(task_key: str, *, output: Any = None) -> None:
                 _end_observation(observation)
         final_output = _merge_trace_output(output, state)
         if final_output is not None:
-            state.root_span.set_trace_io(output=final_output)
             state.root_span.update(output=final_output)
+            # 更新 trace 级别的 output（v3 API）
+            try:
+                state.root_span.update_trace(output=final_output)
+            except Exception:
+                pass
         state.root_span.end()
     except Exception as exc:  # pragma: no cover - fail-open
         _debug(f"finish trace failed: {exc}")
@@ -695,6 +731,10 @@ def on_pre_llm_call(*, task_id: str = "", session_id: str = "", platform: str = 
     # pre_llm_call used for context injection; tracing that hook creates an
     # extra orphan/root trace before the real request trace. Only trace the
     # legacy request-shaped call here.
+    _debug(
+        "on_pre_llm_call: "
+        f"session_id={session_id!r} task_id={task_id!r} messages_type={type(messages).__name__}"
+    )
     if not isinstance(messages, list):
         return
 
@@ -748,6 +788,7 @@ def on_pre_llm_request(
     user_message: Any = None,
     **_: Any,
 ) -> None:
+    _debug(f"on_pre_llm_request: session_id={session_id!r} task_id={task_id!r}")
     client = _get_langfuse()
     if client is None:
         return
@@ -777,6 +818,8 @@ def on_pre_llm_request(
                 client=client,
             )
             _TRACE_STATE[task_key] = state
+        # 同步更新 messages 列表
+        state.messages = input_messages if isinstance(input_messages, list) else []
         state.last_updated_at = time.time()
         previous = state.generations.pop(req_key, None)
         if previous is not None:
@@ -859,6 +902,7 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
         usage_details = {
             "input": _input,
             "output": _output,
+            "total": _input + _output
         }
         if _cache_read:
             usage_details["cache_read_input_tokens"] = _cache_read
@@ -904,6 +948,8 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
         gen_metadata["api_duration_s"] = round(api_duration, 3)
     if finish_reason:
         gen_metadata["finish_reason"] = finish_reason
+    if usage_details:
+        gen_metadata['usage'] = usage_details
     _end_observation(
         generation,
         output=output,

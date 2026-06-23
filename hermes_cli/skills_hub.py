@@ -1389,7 +1389,7 @@ def do_sync_personal(direction: str = "both",
                      console: Optional[Console] = None) -> None:
     """Sync personal (Curator-managed) skills with the user's private space.
 
-    Personal skills live under ``viking://user/<you>/skills/`` — owned by one
+    Personal skills live under ``viking://user/<agent-id>/skills/`` — owned by one
     user, managed by the Curator, and invisible to SkillClaw (so they never
     feed team evolution).  This mirrors them between the local
     ``~/.hermes/skills/`` set and the server.

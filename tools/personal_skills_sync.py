@@ -8,8 +8,10 @@ consolidate).  They are deliberately kept OUT of SkillClaw's reach:
     (``resources/skills/`` + every SkillClaw group prefix).  SkillClaw
     evolves them; the local hub installs them as ``source="openviking"`` and
     the Curator never touches them.
-  - **Personal** skills live under the caller's PRIVATE
-    ``viking://user/<you>/skills/`` space.  Only that user can read them, so
+  - **Personal** skills live under the caller's agent-level
+    ``viking://user/<agent-id>/skills/`` space.  Customers of the same agent
+    can read them, while customer-private memories/resources stay under
+    ``viking://user/<agent-id>/peers/<customer-id>/``.  Therefore
     SkillClaw — which only scans the shared resource trees — never consumes
     them for evolution.  They are marked ``created_by="agent"`` locally so
     the Curator manages them.
@@ -258,7 +260,7 @@ def _write_local_skill(skill_dir: Path, files: Dict[str, str]) -> None:
 def fork_team_skills_to_personal_if_empty(quiet: bool = True) -> Dict[str, int]:
     """Seed an empty personal space by forking the team publish skills.
 
-    When a user has NO personal skills yet (``viking://user/<you>/skills/``
+    When an agent has NO personal skills yet (``viking://user/<agent-id>/skills/``
     is empty/absent), copy the team publish skills from
     ``viking://resources/skills/`` into the user's private space so a fresh
     user starts with the base skill set as their own (Curator-managed)
@@ -350,7 +352,7 @@ def push_personal_skills(quiet: bool = True) -> Dict[str, int]:
     """Upload the local agent-created (Curator-managed) skills to the server.
 
     Writes each skill as a directory tree under
-    ``viking://user/<you>/skills/<name>/`` (private space).  Uses
+    ``viking://user/<agent-id>/skills/<name>/``.  Uses
     ``mode="update"`` so re-pushing overwrites stale content.  Skills the
     Curator archived are no longer in the agent-created set and so stop being
     pushed.

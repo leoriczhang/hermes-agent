@@ -1757,7 +1757,7 @@ def cmd_chat(args):
         pass
 
     # Pull personal (Curator-managed) skills from the user's private
-    # OpenViking space (viking://user/<you>/skills/) so an agent's evolved
+    # OpenViking space (viking://user/<agent-id>/skills/) so an agent's evolved
     # skills follow the user across machines. Only fills in skills missing
     # locally; marked created_by=agent so the Curator owns them. Distinct
     # from team skills above (those are SkillClaw-managed, read-only locally).
@@ -12566,7 +12566,7 @@ Examples:
         help="Sync personal (Curator-managed) skills with your private OpenViking space",
         description=(
             "Mirror personal skills between ~/.hermes/skills/ and your "
-            "private viking://user/<you>/skills/ space. Personal skills are "
+            "agent-level viking://user/<agent-id>/skills/ space. Personal skills are "
             "agent-created/evolved skills managed by the Curator and invisible "
             "to SkillClaw (so they never feed team evolution). Requires "
             "OPENVIKING_ENDPOINT and OPENVIKING_USER to be set."

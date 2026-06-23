@@ -73,11 +73,11 @@ def _skillclaw_skill_prefix(group_id: str) -> str:
 
 
 def personal_skill_prefix() -> str:
-    """The per-user private skill namespace: ``viking://user/<you>/skills/``.
+    """The agent-level skill namespace: ``viking://user/<agent-id>/skills/``.
 
-    Personal skills are agent-created/evolved skills owned by a single user
-    and managed by the Hermes Curator (NOT SkillClaw).  They live in the
-    user's private OpenViking space (only that user can read them), so
+    Personal skills are agent-created/evolved skills managed by the Hermes
+    Curator (NOT SkillClaw).  In the current OpenViking layout they live in
+    the agent-level OpenViking space shared by that agent's customers, so
     SkillClaw — which only scans the shared ``resources/...`` skill trees —
     never consumes them for team evolution.  Returns an empty string when
     ``OPENVIKING_USER`` is unset (personal sync then becomes a no-op).
@@ -90,7 +90,7 @@ def personal_skill_prefix() -> str:
 
 # Skill ownership classes, decided purely by the server namespace prefix
 # (the user-confirmed source of truth for "personal" vs "team").
-SKILL_CLASS_PERSONAL = "personal"   # viking://user/<you>/skills/   — Curator-managed
+SKILL_CLASS_PERSONAL = "personal"   # viking://user/<agent>/skills/ — Curator-managed
 SKILL_CLASS_TEAM = "team"           # viking://resources/...        — SkillClaw-managed
 SKILL_CLASS_UNKNOWN = "unknown"
 
@@ -98,7 +98,7 @@ SKILL_CLASS_UNKNOWN = "unknown"
 def classify_skill_uri(uri: str) -> str:
     """Classify a viking:// skill URI as personal, team, or unknown.
 
-    Personal  = the caller's private ``viking://user/<you>/skills/`` space
+    Personal  = the caller's agent-level ``viking://user/<agent>/skills/`` space
                 (managed by the Curator).
     Team      = the shared ``viking://resources/skills/`` publish prefix and
                 every SkillClaw group prefix (managed by SkillClaw).

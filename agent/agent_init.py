@@ -876,6 +876,25 @@ def init_agent(
             if _sc_user:
                 _sc_headers = client_kwargs.get("default_headers") or {}
                 _sc_headers["X-Skillclaw-User"] = _sc_user
+                _sc_group_ids = os.environ.get("SKILLCLAW_VIKING_GROUP_IDS") or os.environ.get("SKILLCLAW_GROUP_IDS")
+                _sc_root_prefix = os.environ.get("SKILLCLAW_VIKING_ROOT_PREFIX")
+                _ov_account = os.environ.get("OPENVIKING_ACCOUNT")
+                _ov_user = os.environ.get("OPENVIKING_USER")
+                _ov_peer_id = os.environ.get("OPENVIKING_PEER_ID")
+                if _sc_group_ids:
+                    _sc_headers["X-Skillclaw-Group-Ids"] = _sc_group_ids
+                if _sc_root_prefix:
+                    _sc_headers["X-Skillclaw-Root-Prefix"] = _sc_root_prefix
+                if _ov_account:
+                    _sc_headers["X-OpenViking-Account"] = _ov_account
+                    _sc_headers["X-Skillclaw-Viking-Account"] = _ov_account
+                if _ov_user:
+                    _sc_headers["X-OpenViking-User"] = _ov_user
+                    _sc_headers["X-Skillclaw-Viking-User"] = _ov_user
+                    _sc_headers["X-Skillclaw-Viking-Agent-Id"] = _ov_user
+                if _ov_peer_id:
+                    _sc_headers["X-OpenViking-Peer-Id"] = _ov_peer_id
+                    _sc_headers["X-Skillclaw-Viking-Customer-Id"] = _ov_peer_id
                 client_kwargs["default_headers"] = _sc_headers
 
         agent.api_key = client_kwargs.get("api_key", "")

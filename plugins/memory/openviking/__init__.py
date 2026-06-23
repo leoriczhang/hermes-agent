@@ -13,6 +13,7 @@ Config via environment variables (profile-scoped via each profile's .env):
   OPENVIKING_ACCOUNT   — Tenant account (default: default)
   OPENVIKING_USER      — Tenant user (default: default)
   OPENVIKING_AGENT   — Tenant agent (default: hermes)
+  OPENVIKING_DISABLE_ONBOARDING — Disable first-run onboarding prompt/probe
 
 Capabilities:
   - Automatic memory extraction on session commit (6 categories)
@@ -104,6 +105,31 @@ _PERSONAL_FACT_KEYWORDS = (
 _last_active_provider: Optional["OpenVikingMemoryProvider"] = None
 
 
+def _env_truthy(name: str) -> bool:
+    return (os.environ.get(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _onboarding_disabled() -> bool:
+    """Return True when OpenViking cold-start onboarding is explicitly disabled."""
+    return _env_truthy("OPENVIKING_DISABLE_ONBOARDING") or _env_truthy("OPENVIKING_ONBOARDING_DISABLED")
+
+
+def _users_uri(user_id: str, *parts: str) -> str:
+    """Build a URI in the new agent/customer OpenViking namespace."""
+    safe_user = (user_id or "default").strip().strip("/")
+    suffix = "/".join(str(p).strip("/") for p in parts if str(p).strip("/"))
+    return f"viking://user/{safe_user}" + (f"/{suffix}" if suffix else "")
+
+
+def _peer_uri(user_id: str, peer_id: str, *parts: str) -> str:
+    safe_peer = (peer_id or "default").strip().strip("/")
+    return _users_uri(user_id, "peers", safe_peer, *parts)
+
+
+def _is_users_uri(uri: str) -> bool:
+    return str(uri or "").startswith("viking://user/")
+
+
 def _atexit_commit_sessions():
     """Fire on_session_end for the last active provider on process exit."""
     global _last_active_provider
@@ -142,7 +168,7 @@ class _VikingClient:
         self._api_key = api_key
         self._account = account or os.environ.get("OPENVIKING_ACCOUNT", "default")
         self._user = user or os.environ.get("OPENVIKING_USER") or _current_os_user()
-        self._agent = agent or os.environ.get("OPENVIKING_AGENT", "hermes")
+        self._agent = agent if agent is not None else (os.environ.get("OPENVIKING_AGENT") or "")
         self._httpx = _get_httpx()
         if self._httpx is None:
             raise ImportError("httpx is required for OpenViking: pip install httpx")
@@ -154,10 +180,9 @@ class _VikingClient:
         # causes INVALID_ARGUMENT errors even when account="default".
         # User-level keys can omit them (server derives tenancy from the key),
         # but ROOT keys must always include them explicitly.
-        h = {
-            "Content-Type": "application/json",
-            "X-OpenViking-Agent": self._agent,
-        }
+        h = {"Content-Type": "application/json"}
+        if self._agent:
+            h["X-OpenViking-Agent"] = self._agent
         if self._account:
             h["X-OpenViking-Account"] = self._account
         if self._user:
@@ -265,7 +290,7 @@ SEARCH_SCHEMA = {
             },
             "scope": {
                 "type": "string",
-                "description": "Viking URI prefix to scope search (e.g. 'viking://resources/docs/').",
+                "description": "Viking URI prefix to scope search (e.g. 'viking://user/my-agent/memories/').",
             },
             "limit": {"type": "integer", "description": "Max results (default: 10)."},
             "scope": {
@@ -317,7 +342,7 @@ BROWSE_SCHEMA = {
             },
             "path": {
                 "type": "string",
-                "description": "Viking URI path (default: viking://). Examples: 'viking://resources/', 'viking://user/memories/'.",
+                "description": "Viking URI path (default: viking://). Examples: 'viking://user/<agent-id>/memories/', 'viking://user/<agent-id>/skills/'.",
             },
         },
         "required": ["action"],
@@ -460,6 +485,15 @@ ADD_RESOURCE_SCHEMA = {
                 "type": "number",
                 "description": "Timeout in seconds when wait is true.",
             },
+            "scope": {
+                "type": "string",
+                "enum": ["shared", "private"],
+                "description": (
+                    "Where to store the resource when 'to'/'parent' are omitted. "
+                    "shared=agent-level resources readable by all customers; "
+                    "private=customer peer resources. Default: shared."
+                ),
+            },
         },
         "required": ["url"],
     },
@@ -536,12 +570,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread: Optional[threading.Thread] = None
         self._shared_client: Optional[_VikingClient] = None
-        self._team_user = "__team__"
+        self._team_user = ""
         self._feedback_tracking = False
-        # by-peer isolation: when OPENVIKING_PEER_ID is set, the active user's
-        # OWN space (self memory) is the shared team space, and the stable
-        # interaction partner (peer_id) gets a private sub-namespace under
-        # viking://user/{user}/peers/{peer_id}/.  Empty => legacy team_user mode.
+        # Agent/customer isolation: OPENVIKING_USER is the agent-id and
+        # OPENVIKING_PEER_ID is the customer-id. Agent-level memory/resources
+        # live under viking://user/{agent-id}/ and are readable by all
+        # customers; customer-private data lives under
+        # viking://user/{agent-id}/peers/{customer-id}/.
         self._peer_id = ""
         self._session_created = False
 
@@ -576,7 +611,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
             },
             {
                 "key": "user",
-                "description": "OpenViking user ID within the account (defaults to the current OS user, used when local mode, OPENVIKING_API_KEY is empty)",
+                "description": "OpenViking agent ID within the account. This maps to viking://user/{agent-id}/.",
                 "default": _current_os_user(),
                 "env_var": "OPENVIKING_USER",
             },
@@ -588,17 +623,16 @@ class OpenVikingMemoryProvider(MemoryProvider):
             },
             {
                 "key": "team_user",
-                "description": "OpenViking user ID for shared team space (default: __team__)",
+                "description": "Deprecated. Shared memory now uses the agent-level OPENVIKING_USER namespace.",
                 "default": "__team__",
                 "env_var": "OPENVIKING_TEAM_USER",
             },
             {
                 "key": "peer_id",
                 "description": (
-                    "Stable interaction-partner ID for by-peer isolation. When set, "
-                    "the active user's own space is the SHARED team space and this "
-                    "peer's private memory lives under viking://user/{user}/peers/{peer_id}/. "
-                    "Leave blank to use the legacy team_user shared space."
+                    "Stable customer ID for isolation. When set, private memory lives "
+                    "under viking://user/{agent-id}/peers/{customer-id}/ while "
+                    "agent-level memory/resources/skills remain shared."
                 ),
                 "env_var": "OPENVIKING_PEER_ID",
             },
@@ -609,16 +643,15 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._api_key = os.environ.get("OPENVIKING_API_KEY", "")
         self._account = os.environ.get("OPENVIKING_ACCOUNT", "default")
         self._user = os.environ.get("OPENVIKING_USER") or _current_os_user()
-        self._agent = os.environ.get("OPENVIKING_AGENT", "hermes")
+        self._agent = os.environ.get("OPENVIKING_AGENT") or ""
         self._session_id = session_id
         self._turn_count = 0
         self._session_created = False
 
-        # by-peer isolation mode (see __init__): a non-empty OPENVIKING_PEER_ID
-        # flips the model so the active user's own space IS the shared team
-        # space, and the peer gets a private sub-namespace. Normalize away path
-        # separators so it can never escape the peers/ subtree.
-        raw_peer = os.environ.get("OPENVIKING_PEER_ID", "") or ""
+        # Customer isolation mode (see __init__): a non-empty OPENVIKING_PEER_ID
+        # scopes private writes/searches to the peer subtree. Normalize away
+        # path separators so it can never escape the peers/ subtree.
+        raw_peer = os.environ.get("OPENVIKING_PEER_ID", "") or os.environ.get("OPENVIKING_CUSTOMER_ID", "") or ""
         self._peer_id = raw_peer.strip().replace("/", "_").replace("\\", "_")
 
         try:
@@ -635,36 +668,20 @@ class OpenVikingMemoryProvider(MemoryProvider):
 
         self._feedback_tracking = os.environ.get("OPENVIKING_FEEDBACK_TRACKING", "").lower() in ("1", "true", "yes")
 
+        self._team_user = self._user
+        self._shared_client = self._client
         if self._peer_id:
-            # In by-peer mode the team space is the active user's OWN self
-            # memory, so the "shared" client is just the same user. We do NOT
-            # spin up a separate __team__ user — self == team.
-            self._team_user = self._user
-            self._shared_client = self._client
             # Peer memory only gets extracted on commit when the session was
             # created with an explicit peer-enabled memory_policy (server
             # default is peer.enabled=False). Create it up-front.
             self._ensure_session_with_peer_policy()
-        else:
-            # Legacy mode: dedicated team_user shared space.
-            self._team_user = os.environ.get("OPENVIKING_TEAM_USER", "__team__")
-            try:
-                self._shared_client = _VikingClient(
-                    self._endpoint, self._api_key,
-                    account=self._account, user=self._team_user, agent=self._agent,
-                )
-                if not self._shared_client.health():
-                    logger.warning("OpenViking shared client at %s is not reachable", self._endpoint)
-                    self._shared_client = None
-            except Exception:
-                self._shared_client = None
 
         # Register as the last active provider for atexit safety net
         global _last_active_provider
         _last_active_provider = self
 
     def _ensure_session_with_peer_policy(self) -> None:
-        """Create the session with a peer-enabled memory_policy (by-peer mode).
+        """Create the session with a peer-enabled memory_policy (customer mode).
 
         OpenViking only extracts peer memory on commit when the session's
         memory_policy has ``peer.enabled=true`` (the server default is False,
@@ -697,9 +714,11 @@ class OpenVikingMemoryProvider(MemoryProvider):
         stat probe raises on NOT_FOUND, which is exactly the new-user case,
         so a raised error maps to "needs onboarding".
         """
+        if _onboarding_disabled():
+            return False
         if not self._client:
             return False
-        profile_uri = f"viking://user/{self._user}/memories/profile.md"
+        profile_uri = _users_uri(self._user, "memories", "profile.md")
         try:
             resp = self._client.get("/api/v1/fs/stat", params={"uri": profile_uri})
         except Exception:
@@ -722,8 +741,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
             if self._shared_client:
                 shared_section = (
                     "\n\n## Shared Team Knowledge\n"
-                    f"Team space available (user: {self._team_user}). "
-                    "L2/L3 memories are automatically written to the shared team space. "
+                    f"Agent-level shared space available (agent: {self._team_user}). "
+                    "L2/L3 memories are automatically written to the shared agent space. "
                     "Use `scope=shared` in viking_remember to force writing to team space, "
                     "or `scope=private` to keep it personal. "
                     "Use `scope=shared` in viking_search to search only team knowledge.\n"
@@ -733,7 +752,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
 
             onboarding_section = ""
             try:
-                if self._user_needs_onboarding():
+                if not _onboarding_disabled() and self._user_needs_onboarding():
                     onboarding_section = (
                         "\n\n## First-Run Onboarding (IMPORTANT — new teammate detected)\n"
                         f"The current user (`{self._user}`) has no personal profile yet "
@@ -764,16 +783,16 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 f"You are talking to OpenViking user `{self._user}`. This is the "
                 "authoritative identity for THIS session, set from the environment — "
                 "NOT something to be inferred from search results.\n"
-                f"- This user's personal memory lives under `viking://user/{self._user}/`.\n"
-                f"- The shared team space is `viking://user/{self._team_user}/`.\n"
+                f"- The agent-level shared space lives under `{_users_uri(self._user)}/`.\n"
+                f"- This customer's private memory lives under `{_peer_uri(self._user, self._peer_id)}/` when OPENVIKING_PEER_ID is set.\n"
                 "- When the user asks about themselves (\"who am I\", \"我是谁\", their "
                 "name/role/preferences), answer ONLY from this user's OWN private space "
                 "(use `viking_search` with `scope=private`, or read "
-                f"`viking://user/{self._user}/memories/profile.md`). NEVER attribute "
+                f"`{_peer_uri(self._user, self._peer_id, 'memories', 'profile.md') if self._peer_id else _users_uri(self._user, 'memories', 'profile.md')}`). NEVER attribute "
                 "another teammate's profile, name, or facts to the current user, even if "
                 "such a result ranks highly in a broad search.\n"
-                "- If this user's private space has no identity info yet, say so and run "
-                "the onboarding interview below rather than guessing from team/other-user data.\n\n"
+                "- If this user's private space has no identity info yet, say so rather "
+                "than guessing from team/other-user data.\n\n"
             )
 
             return (
@@ -924,10 +943,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 )
                 sid = self._session_id
 
-                # In by-peer mode every message carries the peer_id so commit
+                # In customer mode every message carries the peer_id so commit
                 # extracts this turn's memories into the peer's private subtree
-                # (viking://user/{user}/peers/{peer_id}/...) instead of the
-                # shared self space. Empty peer_id => self memory (legacy).
+                # (viking://user/{agent}/peers/{customer}/...) instead of the
+                # shared agent-level space. Empty peer_id => agent-level memory.
                 user_msg: Dict[str, Any] = {
                     "role": "user",
                     "content": user_content[:4000],  # trim very long messages
@@ -980,36 +999,24 @@ class OpenVikingMemoryProvider(MemoryProvider):
         except Exception as e:
             logger.warning("OpenViking session commit failed: %s", e)
 
-        # Commit shared session (legacy team_user mode only). In by-peer mode
-        # the shared client IS the active user's own client, so there is no
-        # separate _shared session to commit — self memory was already
-        # extracted by the main commit above.
-        if self._shared_client and not self._peer_id:
-            try:
-                shared_session_id = f"{self._session_id}_shared"
-                self._shared_client.post(f"/api/v1/sessions/{shared_session_id}/commit")
-                logger.info("OpenViking shared session %s committed", shared_session_id)
-            except Exception as e:
-                logger.debug("OpenViking shared session commit failed: %s", e)
+        # No legacy shared-session commit: the agent-level namespace is the
+        # shared space and the main session commit has already handled it.
 
     def _build_memory_uri(self, subdir: str, scope: str = "private") -> str:
         """Build a viking:// memory URI under the appropriate user/subdir.
         scope: "private" uses personal space, "shared" uses team space.
 
-        by-peer mode: "private" writes to the peer subtree
-        viking://user/{user}/peers/{peer_id}/memories/..., "shared" writes to
-        the user's OWN self memory (which is the shared team space).
-        Legacy mode: "shared" uses team_user, "private" uses the user.
+        Customer mode: "private" writes to the peer subtree
+        viking://user/{agent}/peers/{customer}/memories/..., "shared" writes
+        to the agent-level memory shared by all customers. Without a peer id,
+        private and shared both resolve to the agent-level namespace.
         """
         slug = uuid.uuid4().hex[:12]
-        if self._peer_id:
-            if scope == "shared":
-                base = f"viking://user/{self._user}/memories"
-            else:
-                base = f"viking://user/{self._user}/peers/{self._peer_id}/memories"
-            return f"{base}/{subdir}/mem_{slug}.md"
-        user = self._team_user if scope == "shared" else self._user
-        return f"viking://user/{user}/memories/{subdir}/mem_{slug}.md"
+        if self._peer_id and scope != "shared":
+            base = _peer_uri(self._user, self._peer_id, "memories")
+        else:
+            base = _users_uri(self._user, "memories")
+        return f"{base}/{subdir}/mem_{slug}.md"
 
     def _client_for_scope(self, scope: str) -> Optional[_VikingClient]:
         """Return the appropriate client for the given scope."""
@@ -1167,7 +1174,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
     def _scoped_targets(self, scope: str) -> List[tuple]:
         """Return ``(target_uri, peer_id)`` pairs a search may touch for ``scope``.
 
-        ``peer_id`` is non-empty only for the self-memory target in by-peer
+        ``peer_id`` is non-empty only for the agent-memory target in customer
         mode, where ``find``'s peer_id parameter makes the server return the
         active user's own (team) memory PLUS this peer's private memory in a
         single call — exactly the "shared + isolated" view we want.
@@ -1186,22 +1193,21 @@ class OpenVikingMemoryProvider(MemoryProvider):
         """
         # Shared skill trees only — NOT raw session logs (see docstring).
         # Skills are published & versioned by SkillClaw's evolution pipeline
-        # under resources/<root_prefix>/<group_id>/skills/, mirroring
-        # SKILLCLAW_VIKING_ROOT_PREFIX / SKILLCLAW_VIKING_GROUP_IDS so
-        # non-"team-a" deployments still work.
+        # under viking://user/{agent_id}/skills/ (agent-level, readable by
+        # every customer). SKILLCLAW_VIKING_AGENT_IDS allows injecting
+        # additional Agent namespaces whose skills should be searchable.
         shared_resources: List[tuple] = []
-        root_prefix = os.environ.get("SKILLCLAW_VIKING_ROOT_PREFIX", "skillclaw").strip("/")
-        group_ids = os.environ.get("SKILLCLAW_VIKING_GROUP_IDS", "").strip()
-        for gid in (g.strip() for g in group_ids.split(",")):
-            if gid:
+        extra_agents = os.environ.get("SKILLCLAW_VIKING_AGENT_IDS", "").strip()
+        for aid in (a.strip() for a in extra_agents.split(",")):
+            if aid:
                 shared_resources.append(
-                    (f"viking://resources/{root_prefix}/{gid}/skills/", "")
+                    (f"viking://user/{aid}/skills/", "")
                 )
 
         if self._peer_id:
-            # by-peer mode: self memory == team space; peer subtree == private.
-            self_mem = f"viking://user/{self._user}/memories"
-            peer_mem = f"viking://user/{self._user}/peers/{self._peer_id}/memories"
+            # Customer mode: agent memory == shared; peer subtree == private.
+            self_mem = _users_uri(self._user, "memories")
+            peer_mem = _peer_uri(self._user, self._peer_id, "memories")
             if scope == "private":
                 # Peer's own private memory only.
                 return [(peer_mem, "")] + shared_resources
@@ -1211,8 +1217,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
             # "all": one call covering self + peer via the peer_id parameter.
             return [(self_mem, self._peer_id)] + shared_resources
 
-        user_uri = f"viking://user/{self._user}/"
-        team_uri = f"viking://user/{self._team_user}/"
+        user_uri = _users_uri(self._user) + "/"
+        team_uri = _users_uri(self._team_user or self._user) + "/"
         if scope == "private":
             return [(user_uri, "")] + shared_resources
         if scope == "shared":
@@ -1314,12 +1320,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
         for sort_score, entry in scored_entries:
             uri = entry.get("uri", "")
             abstract = entry.get("abstract", "")
-            # Team space and the shared resources/ tree are both team-wide;
-            # only viking://user/<other>/ would be private (and is already
+            # Team space and the shared skills tree are both agent-wide;
+            # only viking://user/<other-agent>/... would be outside this
+            # agent/customer namespace (and is already
             # excluded by query-time scoping).
             is_shared = (
                 f"/user/{self._team_user}/" in uri
-                or uri.startswith("viking://resources/")
+                or "/skills/" in uri
             )
             scope_label = "SHARED" if is_shared else "PRIVATE"
             entry["scope"] = scope_label
@@ -1555,7 +1562,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
         reason = args.get("reason", "")
 
         # Gate: shared space archival requires curator confirmation
-        is_shared = f"/user/{self._team_user}/" in uri
+        is_shared = f"/user/{self._team_user}/" in uri or (
+            _is_users_uri(uri) and f"/peers/" not in uri
+        )
         if is_shared and mode == "archive":
             if "__curator__" not in reason:
                 return json.dumps({
@@ -1678,7 +1687,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
         note = args.get("note", "")
 
         # Determine which client to use based on URI
-        is_shared = f"/user/{self._team_user}/" in uri
+        is_shared = f"/user/{self._team_user}/" in uri or (
+            _is_users_uri(uri) and f"/peers/" not in uri
+        )
         feedback_client = self._shared_client if is_shared else self._client
         if not feedback_client:
             return tool_error("OpenViking server not connected")
@@ -1788,6 +1799,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
         for key in ("reason", "to", "parent", "instruction", "wait", "timeout"):
             if key in args and args[key] not in {None, ""}:
                 payload[key] = args[key]
+
+        if "to" not in payload and "parent" not in payload:
+            scope = str(args.get("scope") or "shared").strip().lower()
+            if scope == "private" and self._peer_id:
+                payload["parent"] = _peer_uri(self._user, self._peer_id, "resources")
+            else:
+                payload["parent"] = _users_uri(self._user, "resources")
 
         parsed_url = urlparse(url)
         if _is_remote_resource_source(url):

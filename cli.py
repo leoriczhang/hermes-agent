@@ -12399,6 +12399,10 @@ class HermesCLI:
         # Never interrupt a resumed conversation with an onboarding turn.
         if getattr(self, "_resumed", False):
             return
+        if (os.environ.get("OPENVIKING_DISABLE_ONBOARDING", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+            return
+        if (os.environ.get("OPENVIKING_ONBOARDING_DISABLED", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+            return
         # OpenViking is the only provider that supports the cold-start probe.
         if not os.environ.get("OPENVIKING_ENDPOINT"):
             return

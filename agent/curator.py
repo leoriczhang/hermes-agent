@@ -1536,7 +1536,7 @@ def run_curator_review(
         save_state(state2)
 
         # Mirror the post-curation personal skill set to the user's private
-        # OpenViking space (viking://user/<you>/skills/) so evolved skills
+        # OpenViking space (viking://user/<agent-id>/skills/) so evolved skills
         # survive a machine swap. Best-effort, env-gated, never blocks the
         # run. Skipped during dry-run (nothing changed) — see caller guard.
         if not dry_run:

@@ -150,12 +150,12 @@ agent 会自动记住你说过的事情：
 
 | 内容类型 | 存储位置 | 谁能看到 |
 |---------|---------|---------|
-| "我叫 XXX"、个人偏好 | `viking://user/<你>/` | 只有你 |
-| 技术方案、SOP、部署流程 | `viking://user/__team__/` | 全组 |
+| Agent 级记忆 / resources / skills | `viking://user/<agent-id>/` | 使用该 Agent 的所有 customer |
+| Customer 私有记忆 / resources | `viking://user/<agent-id>/peers/<customer-id>/` | 仅该 customer |
 | 对话 session | `viking://resources/skillclaw/team-a/sessions/` | 系统消费后删除 |
 | 进化的 skill | `viking://resources/skillclaw/team-a/skills/` | 全组自动加载 |
 
-**不用担心隐私**：个人信息绝不会泄露到团队空间。
+**不用担心隐私**：customer 级信息进入 `peers/<customer-id>/`，不会写到 agent 级共享空间。
 
 ---
 
